@@ -1,6 +1,27 @@
 "use client";
 
+import { upload } from "@vercel/blob/client";
 import { useCallback, useRef, useState } from "react";
+
+async function readJsonOrError(res: Response): Promise<{
+  ok: boolean;
+  data: Record<string, unknown> | null;
+  errorText: string | null;
+}> {
+  const text = await res.text();
+  try {
+    const data = JSON.parse(text) as Record<string, unknown>;
+    return { ok: res.ok, data, errorText: null };
+  } catch {
+    return {
+      ok: res.ok,
+      data: null,
+      errorText:
+        text.slice(0, 200) ||
+        `Server returned HTTP ${res.status} with no body.`,
+    };
+  }
+}
 
 type ModelKey = "kling-2.6-std" | "kling-2.6-pro" | "kling-3-std" | "kling-3-pro";
 
@@ -207,14 +228,19 @@ export default function Page() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ apiKey: key, model: modelKey, taskId }),
           });
-          const data = await res.json();
-          setRawResponse(data);
-          if (!res.ok) {
+          const parsed = await readJsonOrError(res);
+          const data = parsed.data ?? {};
+          if (parsed.data) setRawResponse(parsed.data);
+          if (!parsed.ok) {
             stopPolling();
             stopTimeout();
             await cleanupBlobs();
             setStatus("error");
-            setErrorMessage(data.error || "Status check failed.");
+            setErrorMessage(
+              (data.error as string | undefined) ||
+                parsed.errorText ||
+                "Status check failed.",
+            );
             setProgress(0);
             return;
           }
@@ -229,11 +255,18 @@ export default function Page() {
             setProgressLabel("Done! 100%");
             return;
           }
+          const pickStatus = (v: unknown): string | undefined => {
+            if (v && typeof v === "object") {
+              const s = (v as Record<string, unknown>).status;
+              if (typeof s === "string") return s;
+            }
+            return undefined;
+          };
           const taskStatus = (
-            (data?.status as string | undefined) ??
-            (data?.data?.status as string | undefined) ??
-            (data?.result?.status as string | undefined) ??
-            (data?.task?.status as string | undefined) ??
+            pickStatus(data) ??
+            pickStatus(data.data) ??
+            pickStatus(data.result) ??
+            pickStatus(data.task) ??
             ""
           ).toLowerCase();
           if (["failed", "error", "cancelled"].includes(taskStatus)) {
@@ -291,30 +324,22 @@ export default function Page() {
       setProgress(5);
       setProgressLabel("Uploading image... 5%");
 
-      const imgForm = new FormData();
-      imgForm.append("file", imageFile);
-      imgForm.append("fileType", "image");
-      const imgRes = await fetch("/api/upload", {
-        method: "POST",
-        body: imgForm,
+      const imgBlob = await upload(imageFile.name, imageFile, {
+        access: "public",
+        handleUploadUrl: "/api/upload",
+        clientPayload: JSON.stringify({ kind: "image" }),
       });
-      const imgData = await imgRes.json();
-      if (!imgRes.ok) throw new Error(imgData.error || "Image upload failed.");
-      uploadedImageUrl.current = imgData.url;
+      uploadedImageUrl.current = imgBlob.url;
 
       setProgress(30);
       setProgressLabel("Uploading video... 30%");
 
-      const vidForm = new FormData();
-      vidForm.append("file", videoFile);
-      vidForm.append("fileType", "video");
-      const vidRes = await fetch("/api/upload", {
-        method: "POST",
-        body: vidForm,
+      const vidBlob = await upload(videoFile.name, videoFile, {
+        access: "public",
+        handleUploadUrl: "/api/upload",
+        clientPayload: JSON.stringify({ kind: "video" }),
       });
-      const vidData = await vidRes.json();
-      if (!vidRes.ok) throw new Error(vidData.error || "Video upload failed.");
-      uploadedVideoUrl.current = vidData.url;
+      uploadedVideoUrl.current = vidBlob.url;
 
       setProgress(55);
       setProgressLabel("Sending to Magnific... 55%");
@@ -326,24 +351,34 @@ export default function Page() {
         body: JSON.stringify({
           apiKey,
           model,
-          image_url: imgData.url,
-          video_url: vidData.url,
+          image_url: imgBlob.url,
+          video_url: vidBlob.url,
           prompt,
           character_orientation: orientation,
           cfg_scale: cfgScale,
         }),
       });
-      const genData = await genRes.json();
-      setRawResponse(genData);
-      if (!genRes.ok)
-        throw new Error(genData.error || "Generation request failed.");
+      const genParsed = await readJsonOrError(genRes);
+      if (genParsed.data) setRawResponse(genParsed.data);
+      if (!genParsed.ok) {
+        const errMsg =
+          (genParsed.data?.error as string | undefined) ||
+          genParsed.errorText ||
+          "Generation request failed.";
+        throw new Error(errMsg);
+      }
+      const genData = genParsed.data ?? {};
       if (!genData.taskId)
         throw new Error("No taskId returned. Check raw response.");
 
       setProgress(65);
       setProgressLabel("Task created, waiting for result... 65%");
       setStatus("polling");
-      startPolling(genData.taskId, genData.model || model, apiKey);
+      startPolling(
+        genData.taskId as string,
+        ((genData.model as ModelKey | undefined) || model) as ModelKey,
+        apiKey,
+      );
     } catch (err) {
       stopPolling();
       stopTimeout();
